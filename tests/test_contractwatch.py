@@ -128,6 +128,9 @@ class Fixes(unittest.TestCase):
         self.assertTrue(uses)
         for u in uses:
             self.assertRegex(u, r"@[0-9a-f]{40}$")
+        # family-standard pins (checkout v5.0.0 / setup-python v6.0.0)
+        self.assertIn("actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8", ci)
+        self.assertIn("actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c", ci)
 
 
 class DupHeader(unittest.TestCase):
@@ -151,6 +154,188 @@ class Sample(unittest.TestCase):
         cw.main(["due", "--db", db, "--today", "2027-01-15", "--out", d])
         want = slurp(os.path.join(ROOT, "examples", "output", "due.csv"), "utf-8-sig")
         self.assertEqual(slurp(os.path.join(d, "due.csv"), "utf-8-sig"), want)
+
+
+class V13(unittest.TestCase):
+    def test_bad_notice_days_rejected_not_defaulted(self):
+        d, p = tmp("name,end_date,notice_days\nA,2027-03-01,soon\nB,2027-03-01,99999\nC,2027-03-01,-5\nD,2027-03-01,45\n")
+        db = os.path.join(d, "c.db")
+        self.assertEqual(cw.main(["import", p, "--db", db]), 0)
+        c = cw.connect(db)
+        self.assertEqual(c.execute("select name,notice_days from contracts").fetchall(), [("D", 45)])
+        c.close()
+
+    def test_empty_notice_days_still_defaults(self):
+        d, p = tmp("name,end_date,notice_days\nA,2027-03-01,\n")
+        db = os.path.join(d, "c.db")
+        self.assertEqual(cw.main(["import", p, "--db", db]), 0)
+        c = cw.connect(db)
+        self.assertEqual(c.execute("select notice_days from contracts").fetchone(), (30,))
+        c.close()
+
+    def test_amendment_flagged_not_duplicated(self):
+        import io, contextlib
+        d = tempfile.mkdtemp()
+        p1 = os.path.join(d, "a.csv"); p2 = os.path.join(d, "b.csv")
+        with open(p1, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date,note\nLease,ACME,2027-03-01,old rent\n")
+        with open(p2, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date,note\nLease,ACME,2027-03-01,new rent\n")
+        db = os.path.join(d, "c.db")
+        self.assertEqual(cw.main(["import", p1, "--db", db]), 0)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cw.main(["import", p2, "--db", db]), 0)
+        self.assertIn("possible amendment", buf.getvalue())
+        c = cw.connect(db)
+        self.assertEqual(c.execute("select count(*) from contracts").fetchone()[0], 1)
+        self.assertEqual(c.execute("select note from contracts").fetchone(), ("old rent",))
+        c.close()
+        conf = rd(os.path.join(d, "conflicts.csv"))
+        self.assertEqual(len(conf), 1)
+        self.assertEqual(conf[0]["stored_note"], "old rent")
+        self.assertEqual(conf[0]["new_note"], "new rent")
+
+    def test_different_end_date_is_a_distinct_contract(self):
+        # cyber: same contract listed for 2027 and 2028 in one file is two contracts, not an amendment
+        d, p = tmp("name,party,end_date\nLease,ACME,2027-03-01\nLease,ACME,2028-03-01\n")
+        db = os.path.join(d, "c.db")
+        self.assertEqual(cw.main(["import", p, "--db", db]), 0)
+        c = cw.connect(db)
+        self.assertEqual(c.execute("select count(*) from contracts").fetchone()[0], 2)
+        c.close()
+        self.assertFalse(os.path.exists(os.path.join(d, "conflicts.csv")))
+
+    def test_conflicts_csv_cells_guarded(self):
+        d = tempfile.mkdtemp()
+        p1 = os.path.join(d, "a.csv"); p2 = os.path.join(d, "b.csv")
+        with open(p1, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date,note\n=1+1,ACME,2027-03-01,old\n")
+        with open(p2, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date,note,value\n=1+1,ACME,2027-03-01,@note,+changed\n")
+        db = os.path.join(d, "c.db")
+        cw.main(["import", p1, "--db", db]); cw.main(["import", p2, "--db", db])
+        conf = rd(os.path.join(d, "conflicts.csv"))[0]
+        self.assertTrue(conf["name"].startswith("'="))
+        self.assertTrue(conf["new_note"].startswith("'@"))
+        self.assertTrue(conf["new_value"].startswith("'+"))
+
+    def test_corrupt_db_row_skipped_not_fatal(self):
+        import io, contextlib
+        d, p = tmp("name,end_date\nA,2027-03-01\n")
+        db = os.path.join(d, "c.db")
+        cw.main(["import", p, "--db", db])
+        c = cw.connect(db)
+        c.execute("INSERT INTO contracts(name,party,end_date,notice_days,value,note) VALUES('B','x','not-a-date',30,NULL,NULL)")
+        c.commit(); c.close()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cw.main(["due", "--db", db, "--today", "2027-01-15", "--out", os.path.join(d, "o")]), 0)
+        self.assertIn("unreadable end date", buf.getvalue())
+        rows = rd(os.path.join(d, "o", "due.csv"))
+        self.assertEqual([r["name"] for r in rows], ["A"])
+
+    def test_corrupt_notice_days_skipped_not_fatal(self):
+        import io, contextlib
+        d, p = tmp("name,end_date\nA,2027-03-01\n")
+        db = os.path.join(d, "c.db")
+        cw.main(["import", p, "--db", db])
+        c = cw.connect(db)
+        c.execute("INSERT INTO contracts(name,party,end_date,notice_days) VALUES('B','x','2027-02-01',NULL)")
+        c.execute("INSERT INTO contracts(name,party,end_date,notice_days) VALUES('C','x','2027-02-01','abc')")
+        c.commit(); c.close()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cw.main(["due", "--db", db, "--today", "2027-01-15", "--out", os.path.join(d, "o")]), 0)
+        self.assertIn("2 stored row(s)", buf.getvalue())
+        self.assertEqual([r["name"] for r in rd(os.path.join(d, "o", "due.csv"))], ["A"])
+
+    def test_corrupt_marker_treated_as_no_previous_run(self):
+        d, p = tmp("name,end_date\nA,2027-03-01\n")
+        db = os.path.join(d, "c.db")
+        cw.main(["import", p, "--db", db])
+        with open(db + ".lastrun", "w", encoding="utf-8") as f:
+            f.write("garbage\xff not a date")
+        self.assertEqual(cw.main(["due", "--db", db, "--today", "2027-01-15", "--out", os.path.join(d, "o")]), 0)
+
+    def test_html_shows_notes(self):
+        d, p = tmp("name,end_date,note\nA,2027-03-01,renewal price went up\n")
+        run(d, p)
+        self.assertIn("renewal price went up", slurp(os.path.join(d, "o", "due.html")))
+
+    def test_stale_run_warning(self):
+        import io, contextlib
+        d, p = tmp("name,end_date\nA,2027-03-01\n")
+        db = os.path.join(d, "c.db")
+        cw.main(["import", p, "--db", db])
+        cw.main(["due", "--db", db, "--today", "2027-01-15", "--out", os.path.join(d, "o")])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cw.main(["due", "--db", db, "--today", "2027-01-20", "--out", os.path.join(d, "o")])
+        self.assertIn("Last check was 5 days ago", buf.getvalue())
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            cw.main(["due", "--db", db, "--today", "2027-01-25", "--out", os.path.join(d, "o"), "--stale-days", "0"])
+        self.assertNotIn("Warning", buf2.getvalue())
+
+    def test_symlink_output_refused(self):
+        d, p = tmp("name,end_date\nA,2027-03-01\n")
+        db = os.path.join(d, "c.db")
+        cw.main(["import", p, "--db", db])
+        out = os.path.join(d, "o")
+        os.makedirs(out)
+        os.symlink(p, os.path.join(out, "due.csv"))
+        self.assertEqual(cw.main(["due", "--db", db, "--today", "2027-01-15", "--out", out]), 2)
+        self.assertEqual(slurp(p), "name,end_date\nA,2027-03-01\n")
+
+    def _due_with_rows(self, rows, today="2027-01-15"):
+        import io, contextlib
+        d, p = tmp("name,end_date\nA,2027-03-01\n")
+        db = os.path.join(d, "c.db")
+        cw.main(["import", p, "--db", db])
+        c = cw.connect(db)
+        for r in rows:
+            c.execute("INSERT INTO contracts(name,party,end_date,notice_days,value,note) VALUES(?,?,?,?,?,?)", r)
+        c.commit(); c.close()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cw.main(["due", "--db", db, "--today", today, "--out", os.path.join(d, "o")])
+        return rc, buf.getvalue(), [r["name"] for r in rd(os.path.join(d, "o", "due.csv"))]
+
+    def test_huge_and_out_of_range_notice_days_skipped(self):
+        rc, out, names = self._due_with_rows([
+            ("B", "x", "2027-02-01", 10**15, "", ""), ("C", "x", "2027-02-01", -10**15, "", ""),
+            ("D", "x", "2027-02-01", 3651, "", ""), ("E", "x", "2027-02-01", -1, "", "")])
+        self.assertEqual(rc, 0)
+        self.assertIn("4 stored row(s)", out)
+        self.assertEqual(names, ["A"])
+
+    def test_inf_notice_days_string_skipped(self):
+        # a 5000-digit numeric string is read by SQLite as REAL inf; int(inf) raises OverflowError
+        rc, out, names = self._due_with_rows([("B", "x", "2027-02-01", "9" * 5000, "", "")])
+        self.assertEqual(rc, 0)
+        self.assertIn("1 stored row(s)", out)
+        self.assertEqual(names, ["A"])
+
+    def test_date_min_overflow_skipped(self):
+        rc, out, names = self._due_with_rows([("B", "x", "0001-01-05", 3650, "", "")])
+        self.assertEqual(rc, 0)
+        self.assertIn("1 stored row(s)", out)
+        self.assertEqual(names, ["A"])
+
+    def test_today_at_calendar_end_does_not_crash(self):
+        rc, out, names = self._due_with_rows([("B", "x", "9999-12-30", 30, "", "")], today="9999-12-31")
+        self.assertEqual(rc, 0)
+
+    def test_null_text_and_non_text_values_do_not_crash(self):
+        rc, out, names = self._due_with_rows([(None, None, "2027-02-01", 30, 12345, 6.5)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(names), 2)
+
+    def test_nul_byte_in_stored_text_stripped_not_fatal(self):
+        rc, out, names = self._due_with_rows([("B\x00x", "p\x00", "2027-02-01", 30, "v\x00", "n\x00ote")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(names), ["A", "Bx"])
 
 
 if __name__ == "__main__":
