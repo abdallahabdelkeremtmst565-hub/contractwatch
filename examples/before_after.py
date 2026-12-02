@@ -19,7 +19,7 @@ for r in rows:
 d = tempfile.mkdtemp(); p = os.path.join(d, "c.db")
 cw.main(["import", os.path.join(here, "contracts_sample.csv"), "--db", p])
 db = cw.connect(p)
-after = {r["name"] for r in cw.rows_due(db, today, 60) if r["status"] in ("notice_soon", "notice_passed")}
+after = {r["name"] for r in cw.rows_due(db, today, 60)[0] if r["status"] in ("notice_soon", "notice_passed")}
 def score(x):
     return f"found {len(x & truth)}/25, false alarms {len(x - truth)}"
 print("BEFORE (ISO-only, end date within 60 days):", score(before))
