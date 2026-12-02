@@ -338,5 +338,98 @@ class V13(unittest.TestCase):
         self.assertEqual(sorted(names), ["A", "Bx"])
 
 
+class Round4(unittest.TestCase):
+    def test_db_named_conflicts_csv_is_refused_and_never_overwritten(self):
+        d = tempfile.mkdtemp()
+        db = os.path.join(d, "conflicts.csv")
+        p1 = os.path.join(d, "a.csv")
+        with open(p1, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date,note\nLease,ACME,2027-03-01,old\n")
+        self.assertEqual(cw.main(["import", p1, "--db", db]), 2)
+        self.assertFalse(os.path.exists(db))
+        # an existing SQLite file with that name stays readable
+        import sqlite3
+        c = sqlite3.connect(db); c.execute("create table t(x)"); c.commit(); c.close()
+        self.assertEqual(cw.main(["import", p1, "--db", db]), 2)
+        c = sqlite3.connect(db); self.assertEqual(c.execute("select count(*) from sqlite_master").fetchone()[0], 1); c.close()
+
+    def test_renewal_with_new_end_date_is_held_for_review(self):
+        d = tempfile.mkdtemp()
+        p1 = os.path.join(d, "a.csv"); p2 = os.path.join(d, "b.csv")
+        with open(p1, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date\nLease,ACME,2027-03-01\n")
+        with open(p2, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date\nLease,ACME,2028-03-01\nOther,ZED,2027-05-01\n")
+        db = os.path.join(d, "c.db")
+        self.assertEqual(cw.main(["import", p1, "--db", db]), 0)
+        self.assertEqual(cw.main(["import", p2, "--db", db]), 0)
+        c = cw.connect(db)
+        self.assertEqual(sorted(c.execute("select name,end_date from contracts").fetchall()), [("Lease", "2027-03-01"), ("Other", "2027-05-01")])
+        c.close()
+        conf = rd(os.path.join(d, "conflicts.csv"))
+        self.assertEqual((conf[0]["stored_end_date"], conf[0]["new_end_date"]), ("2027-03-01", "2028-03-01"))
+        # the explicit flag imports the renewal
+        self.assertEqual(cw.main(["import", p2, "--db", db, "--accept-new-end-dates"]), 0)
+        c = cw.connect(db)
+        self.assertEqual(c.execute("select count(*) from contracts").fetchone()[0], 3)
+        c.close()
+
+
+class Round4b(unittest.TestCase):
+    def _two(self, first, second, extra=()):
+        d = tempfile.mkdtemp()
+        p1 = os.path.join(d, "a.csv"); p2 = os.path.join(d, "b.csv")
+        for pth, txt in ((p1, first), (p2, second)):
+            with open(pth, "w", encoding="utf-8") as f:
+                f.write(txt)
+        db = os.path.join(d, "c.db")
+        self.assertEqual(cw.main(["import", p1, "--db", db]), 0)
+        return d, db, p2
+
+    def test_hardlinked_conflicts_csv_is_refused_not_overwritten(self):
+        d, db, p2 = self._two("name,party,end_date,note\nLease,ACME,2027-03-01,old\n", "name,party,end_date,note\nLease,ACME,2027-03-01,new\n")
+        victim = os.path.join(d, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("keep")
+        os.link(victim, os.path.join(d, "conflicts.csv"))
+        self.assertEqual(cw.main(["import", p2, "--db", db]), 2)
+        self.assertEqual(slurp(victim), "keep")
+
+    def test_hardlinked_due_outputs_refused(self):
+        d, db, p2 = self._two("name,end_date\nLease,2027-03-01\n", "name,end_date\nX,2027-03-01\n")
+        out = os.path.join(d, "o"); os.makedirs(out)
+        victim = os.path.join(d, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("keep")
+        os.link(victim, os.path.join(out, "due.html"))
+        self.assertEqual(cw.main(["due", "--db", db, "--today", "2027-01-15", "--out", out]), 2)
+        self.assertEqual(slurp(victim), "keep")
+
+    def test_spelling_variants_do_not_bypass_the_held_back_check(self):
+        for variant in ("lease ", "LEASE", "  Lease"):
+            d, db, p2 = self._two("name,party,end_date\nLease,ACME,2027-03-01\n", f"name,party,end_date\n{variant},acme,2028-03-01\n")
+            self.assertEqual(cw.main(["import", p2, "--db", db]), 0)
+            c = cw.connect(db)
+            self.assertEqual(c.execute("select count(*) from contracts").fetchone()[0], 1, variant)
+            c.close()
+            self.assertEqual(len(rd(os.path.join(d, "conflicts.csv"))), 1)
+        d, db, p2 = self._two("name,end_date\nمدرسة,2027-03-01\n", "name,end_date\nمدرسه,2028-03-01\n")
+        self.assertEqual(cw.main(["import", p2, "--db", db]), 0)
+        c = cw.connect(db); self.assertEqual(c.execute("select count(*) from contracts").fetchone()[0], 1); c.close()
+
+    def test_stale_conflicts_csv_is_called_out(self):
+        import io, contextlib
+        d, db, p2 = self._two("name,party,end_date,note\nLease,ACME,2027-03-01,old\n", "name,party,end_date,note\nLease,ACME,2027-03-01,new\n")
+        self.assertEqual(cw.main(["import", p2, "--db", db]), 0)
+        self.assertTrue(os.path.exists(os.path.join(d, "conflicts.csv")))
+        p3 = os.path.join(d, "c.csv")
+        with open(p3, "w", encoding="utf-8") as f:
+            f.write("name,party,end_date\nNew,ZED,2027-05-01\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cw.main(["import", p3, "--db", db]), 0)
+        self.assertIn("left over from an earlier import", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

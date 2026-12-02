@@ -3,7 +3,7 @@
 import argparse, csv, html, os, re, sqlite3, sys
 from datetime import date, datetime, timedelta
 
-__version__ = "0.1.7"
+__version__ = "0.1.9"
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 MAX_BYTES = 20_000_000
 MAX_ROWS = 100_000
@@ -62,10 +62,18 @@ def safe_cell(v):
 
 def _open_out(path, encoding="utf-8-sig"):
     """Open an output file without following a symlink swapped in after the guard (no-op where unsupported)."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags = os.O_WRONLY | os.O_CREAT   # no O_TRUNC yet: check the file we really opened first
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    return os.fdopen(os.open(path, flags, 0o666), "w", newline="", encoding=encoding)
+    fd = os.open(path, flags, 0o666)
+    try:
+        if os.fstat(fd).st_nlink > 1:
+            raise UserError(f"{clip(path)}: the file has other hard links (it may be another file of yours); refusing to overwrite it")
+        os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "w", newline="", encoding=encoding)
 
 
 def refuse_overwrite(out_path, input_paths):
@@ -80,6 +88,22 @@ def refuse_overwrite(out_path, input_paths):
             pass
     if os.path.islink(out_path):
         raise UserError(f"{clip(out_path)}: a symlink already exists there; refusing to write through it")
+    try:
+        if os.stat(out_path).st_nlink > 1:
+            raise UserError(f"{clip(out_path)}: the file has other hard links (it may be another file of yours); refusing to overwrite it")
+    except FileNotFoundError:
+        pass
+
+
+_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ئ": "ي", "ؤ": "و", "ة": "ه", "ی": "ي", "ک": "ك"})
+
+
+def ckey(s):
+    """Comparison key for a name or party: case, spacing, diacritics and hamza/ya/ta marbuta variants fold together."""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(s or "")).translate(_FOLD).casefold()
+    s = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def days(s):
@@ -96,7 +120,15 @@ def days(s):
 def do_import(a):
     if os.path.getsize(a.csv) > MAX_BYTES:
         raise UserError("file too large")
+    # every file this command may write is checked against the database and the input before anything is opened
+    cp = os.path.join(os.path.dirname(os.path.abspath(a.db)), "conflicts.csv")
+    refuse_overwrite(cp, [a.csv, a.db])
     db = connect(a.db)
+    # contracts already stored before this run: a new end date for one of them is a renewal or a changed
+    # date, which needs a human look, not a second record that would also show up in the due report
+    known = {}
+    for n_, p_, e_, nd_, v_, no_ in db.execute("SELECT name, party, end_date, notice_days, value, note FROM contracts"):
+        known.setdefault((ckey(n_), ckey(p_)), []).append((e_, nd_, v_, no_))
     added = dup = 0
     bad = []
     conflicts = []
@@ -142,13 +174,15 @@ def do_import(a):
                 else:
                     conflicts.append((n, nm, g("party"), d.isoformat(), prev[0], prev[1], prev[2], d.isoformat(), nd, val, note))
                 continue
+            if (ckey(nm), ckey(g("party"))) in known and not a.accept_new_end_dates:
+                old = max(known[(ckey(nm), ckey(g("party")))], key=lambda x: str(x[0]))
+                conflicts.append((n, nm, g("party"), old[0], old[1], old[2], old[3], d.isoformat(), nd, val, note))
+                continue
             db.execute("INSERT INTO contracts(name,party,end_date,notice_days,value,note) VALUES(?,?,?,?,?,?)",
                        (nm, g("party"), d.isoformat(), nd, val, note))
             added += 1
     db.commit()
     if conflicts:
-        cp = os.path.join(os.path.dirname(os.path.abspath(a.db)), "conflicts.csv")
-        refuse_overwrite(cp, [a.csv])
         with _open_out(cp) as f:
             w = csv.writer(f)
             w.writerow(["line", "name", "party", "stored_end_date", "stored_notice_days", "stored_value", "stored_note",
@@ -156,8 +190,11 @@ def do_import(a):
             for c in conflicts:
                 w.writerow([safe_cell(x) for x in c])
     print(f"Imported {added}, duplicates skipped {dup}, rows skipped (bad data) {len(bad)}.")
+    if not conflicts and os.path.exists(cp):
+        print(f"Note: no conflicts in this import. {cp} is left over from an earlier import and does not describe this one.")
     if conflicts:
-        print(f"{len(conflicts)} possible amendment(s) NOT imported: a contract with the same name, party and end date but different details already exists. Review conflicts.csv next to the database.")
+        print(f"{len(conflicts)} possible amendment(s) or changed end date(s) NOT imported: a contract with the same name and party is already stored with other details or another end date. "
+              "Review conflicts.csv next to the database. If a row is a real renewal, import again with --accept-new-end-dates.")
     for n, why in bad[:20]:
         print(f"  line {n}: {why}")
     return 0
@@ -268,6 +305,8 @@ def main(argv=None):
         i.add_argument(f"--{k.replace('_', '-')}-col")
     i.add_argument("--default-notice", type=int, default=30, help="notice days when the file has none")
     i.add_argument("--mdy", action="store_true", help="read 01/02/2027 as month first")
+    i.add_argument("--accept-new-end-dates", action="store_true",
+                   help="import a row whose name and party are already stored but whose end date is new (a renewal); default is to hold it back for review")
     d = sp.add_parser("due", help="list what needs action")
     d.add_argument("--db", default="contracts.db")
     d.add_argument("--within", type=days, default=60)
