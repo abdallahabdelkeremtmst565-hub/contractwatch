@@ -41,7 +41,11 @@ AFTER  (contractwatch, notice deadline):     found 25/25, false alarms 0
 - It does not know your contract terms. Notice days come from your file, so check them.
 - Not legal advice. Dates are as good as the file you load.
 - Two columns with the same name are refused (rename one) so no data is lost.
-- Duplicate rows (same name, party, end date) are ignored on import. A changed end date is a new row; delete the database to start fresh.
+- Duplicate rows (same name, party, end date, details) are ignored on import. A re-import with the same name, party and end date but changed details (an amendment) is NOT imported; a different end date is a distinct contract; it is written to `conflicts.csv` next to the database for your review.
+- A notice-days value that is not a whole number, or is outside 0-3650, makes the row skipped and reported; it is never silently replaced by the default. An empty cell uses `--default-notice`.
+- `due` writes a marker file (`<db>.lastrun`) and warns when the previous check is older than `--stale-days` (default 2, 0 disables), so a missed scheduled run is noticed.
+- Stored rows that cannot be read (bad end date, notice days outside 0-3650) are skipped and counted in a warning; NUL bytes in stored text are removed. If the database holds text that is not valid UTF-8, `due` stops with a database error: treat that database as damaged and re-import from your CSV.
+- Output files (`due.csv`, `due.html`, `conflicts.csv`) are never written over your input file and never through a symlink.
 
 ## Tests
 
